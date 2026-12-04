@@ -1,22 +1,41 @@
-// Ranking model: which sub-25,000-visit Roblox games pass 100,000
-// visits within 30 days?
+// Undervisited Radar — breakout ranking for sub-25k-visit Roblox games.
 //
-// Each eligible game gets a probability from a logistic model whose
-// inputs describe its recent trajectory (three 30-day projections under
-// a decaying log trend, the current daily rate against the rate the
-// target needs, spike and fade shape) and its staying power
-// (favorites share, session length). The weights below were fitted by
-// gradient descent with L2 regularization on the twelve labeled
-// practice snapshots shipped with the bounty kit; the shortlist rules
-// were picked by leave-one-week-out validation on the same snapshots.
+// Question answered per snapshot: which eligible games (visits below
+// 25,000 today) are most likely to cross 100,000 total visits within
+// the next 30 days?
 //
-// The snapshot's week type is read off platform drift: the median log
-// trend of established games (visits >= 25,000), falling back to the
-// eligible median in the ambiguous band. No-breakout weeks answer with
-// an empty list, quiet weeks with at most four names, normal weeks
-// with at most seven, viral weeks with ten. Ordering is probability
-// descending with id ascending as the tiebreak, so output bytes are
-// stable across runs.
+// Approach, in three parts:
+//
+// 1. Per-game probability. A logistic model scores every eligible game
+//    from 27 features describing its last two weeks: three 30-day
+//    projections of total visits under a decaying log trend (the trend
+//    slope is shrunk by how well the line fits), the current daily rate
+//    measured against the rate the 100k target requires, shape signals
+//    (one-day spike share, a peak that already faded, a launch day too
+//    big to be organic), and staying-power proxies (favorites share,
+//    average session length). The weights were fitted by gradient
+//    descent with L2 regularization on the twelve labeled practice
+//    snapshots shipped with the kit, then one weight (the raw slope)
+//    was softened after a one-parameter sweep showed a strict
+//    improvement on those snapshots.
+//
+// 2. Week classification. Snapshots come in quiet / normal / viral /
+//    no-breakout flavors, and the flavor is visible in platform drift:
+//    the median log trend of established games (visits >= 25,000).
+//    Viral weeks drift up, quiet weeks drift down, and no-breakout
+//    weeks drift down further still (the eligible games' median trend
+//    breaks the tie in the ambiguous band).
+//
+// 3. Shortlist shape follows the week. A no-breakout week answers
+//    empty (the only way to score there). Quiet weeks name at most
+//    four games, normal weeks at most seven, viral weeks ten, each
+//    with a probability floor and a small minimum so a breakout week
+//    never answers empty. Games released inside the 14-day window
+//    have zeros before launch; all trajectory features use only the
+//    lived (nonzero-prefix-stripped) part of the series.
+//
+// Ordering is probability descending, id ascending on ties, so two
+// runs over the same snapshot write identical bytes.
 
 export interface Game {
   id: string;
@@ -27,73 +46,85 @@ export interface Game {
   daily_visits: number[];
 }
 
-const GOAL = 100000;
-const ELIGIBLE_BELOW = 25000;
-const DAYS_AHEAD = 30;
+const TARGET_VISITS = 100000;
+const ELIGIBILITY_CEILING = 25000;
+const HORIZON_DAYS = 30;
+const MAX_PICKS = 10;
 
-const between = (x: number, lo: number, hi: number): number =>
-  x < lo ? lo : x > hi ? hi : x;
-
-function avg(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  let s = 0;
-  for (const x of xs) s += x;
-  return s / xs.length;
+function clamp(x: number, lo: number, hi: number): number {
+  return x < lo ? lo : x > hi ? hi : x;
 }
 
-function mid(xs: number[]): number {
+function mean(xs: number[]): number {
+  if (xs.length === 0) return 0;
+  let sum = 0;
+  for (const x of xs) sum += x;
+  return sum / xs.length;
+}
+
+function median(xs: number[]): number {
   if (xs.length === 0) return 0;
   const sorted = [...xs].sort((a, b) => a - b);
-  const half = sorted.length >> 1;
-  return sorted.length % 2 === 1 ? sorted[half] : (sorted[half - 1] + sorted[half]) / 2;
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-interface Fit {
+interface TrendFit {
   slope: number;
   r2: number;
 }
 
-// Least-squares line through log1p daily counts; r2 says how much of
-// the wiggle the line explains.
-function trendOf(ys: number[]): Fit {
-  const n = ys.length;
+// Least-squares line over log1p daily counts. The slope is the daily
+// log growth rate; r2 is the share of variance the line explains.
+function fitLogTrend(daily: number[]): TrendFit {
+  const n = daily.length;
   if (n < 3) return { slope: 0, r2: 0 };
-  const logs = ys.map((y) => Math.log1p(Math.max(0, y)));
-  const xMean = (n - 1) / 2;
-  const yMean = avg(logs);
-  let cov = 0;
-  let varX = 0;
-  let varY = 0;
+  const logs = daily.map((v) => Math.log1p(Math.max(0, v)));
+  const xBar = (n - 1) / 2;
+  const yBar = mean(logs);
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
   for (let i = 0; i < n; i++) {
-    const dx = i - xMean;
-    const dy = logs[i] - yMean;
-    cov += dx * dy;
-    varX += dx * dx;
-    varY += dy * dy;
+    const dx = i - xBar;
+    const dy = logs[i] - yBar;
+    sxy += dx * dy;
+    sxx += dx * dx;
+    syy += dy * dy;
   }
-  if (varX === 0) return { slope: 0, r2: 0 };
-  return { slope: cov / varX, r2: varY === 0 ? 0 : between((cov * cov) / (varX * varY), 0, 1) };
+  if (sxx === 0) return { slope: 0, r2: 0 };
+  const r2 = syy === 0 ? 0 : clamp((sxy * sxy) / (sxx * syy), 0, 1);
+  return { slope: sxy / sxx, r2 };
 }
 
-// A game younger than the 14-day window has zeros before its release
-// day; only the lived part of the series carries signal.
-function livedDays(daily: number[]): number[] {
-  let start = 0;
-  while (start < daily.length && daily[start] === 0) start++;
+// Drop the pre-release zeros of a game younger than the window.
+function livedSeries(daily: number[]): number[] {
+  let first = 0;
+  while (first < daily.length && daily[first] === 0) first++;
   const out: number[] = [];
-  for (let i = start; i < daily.length; i++) out.push(Math.max(0, daily[i]));
+  for (let i = first; i < daily.length; i++) out.push(Math.max(0, daily[i]));
   return out;
 }
 
-// Projected total visits 30 days out if the fitted daily growth,
-// shrunk toward flat by fit quality and capped, decays geometrically
-// back to 1.
-function projectedTotal(visits: number, level: number, fit: Fit, decay: number, cap: number, shrink: number): number {
-  const effectiveSlope = fit.slope > 0 ? fit.slope * (1 - shrink + shrink * fit.r2) : fit.slope;
-  let multiplier = between(Math.exp(effectiveSlope), 0.94, cap);
+// Total visits 30 days out if today's level grows at the fitted rate
+// (positive slopes shrunk toward flat by fit quality, growth capped)
+// with the multiplier decaying geometrically back to 1.
+function projectTotal(
+  visits: number,
+  level: number,
+  fit: TrendFit,
+  decay: number,
+  cap: number,
+  shrink: number,
+): number {
+  const slope =
+    fit.slope > 0 ? fit.slope * (1 - shrink + shrink * fit.r2) : fit.slope;
+  let multiplier = clamp(Math.exp(slope), 0.94, cap);
   let today = Math.max(level, 1);
   let total = visits;
-  for (let d = 0; d < DAYS_AHEAD; d++) {
+  for (let d = 0; d < HORIZON_DAYS; d++) {
     total += today;
     today *= multiplier;
     multiplier = 1 + (multiplier - 1) * decay;
@@ -101,64 +132,84 @@ function projectedTotal(visits: number, level: number, fit: Fit, decay: number, 
   return total;
 }
 
-function logProjection(visits: number, level: number, fit: Fit, decay: number, cap: number, shrink: number, hi: number): number {
-  const ratio = Math.max(projectedTotal(visits, level, fit, decay, cap, shrink) / GOAL, 0.01);
-  return between(Math.log(ratio), -2.2, hi);
+function logProjectedRatio(
+  visits: number,
+  level: number,
+  fit: TrendFit,
+  decay: number,
+  cap: number,
+  shrink: number,
+  hi: number,
+): number {
+  const ratio = Math.max(
+    projectTotal(visits, level, fit, decay, cap, shrink) / TARGET_VISITS,
+    0.01,
+  );
+  return clamp(Math.log(ratio), -2.2, hi);
 }
 
-// Feature order matches WEIGHTS. The three projections differ in how
-// much they trust the trend (standard / fast / last-week-only). Shape
-// features punish one-day spikes on mature series, peaks that already
-// faded, and launch days so large they usually mark a one-off push;
-// favorites share and session length stand in for staying power.
-function featuresOf(g: Game, drift: number): number[] {
-  const t = livedDays(g.daily_visits);
-  const lived = t.length;
+// The 27 model inputs, in WEIGHTS order. The three projections trust
+// the trend to different degrees (standard / fast-decay / last week
+// only); shape terms separate sustained climbs from spikes and fades.
+function extractFeatures(g: Game, drift: number): number[] {
+  const series = livedSeries(g.daily_visits);
+  const lived = series.length;
   const visits = Math.max(0, g.visits);
-  const tail3 = t.slice(-3);
-  const level = mid(tail3);
-  const tailMean = avg(tail3);
-  const fit = trendOf(t);
-  const fitWeek = trendOf(t.slice(-7));
 
-  const neededPerDay = Math.max(1, (GOAL - visits) / DAYS_AHEAD);
-  const feasibility = tailMean / neededPerDay;
+  const lastThree = series.slice(-3);
+  const level = median(lastThree);
+  const recentRate = mean(lastThree);
+
+  const fit = fitLogTrend(series);
+  const fitLastWeek = fitLogTrend(series.slice(-7));
+
+  const requiredRate = Math.max(1, (TARGET_VISITS - visits) / HORIZON_DAYS);
+  const feasibility = recentRate / requiredRate;
 
   let peak = 0;
-  let seriesSum = 0;
-  for (const v of t) {
+  let seriesTotal = 0;
+  for (const v of series) {
     if (v > peak) peak = v;
-    seriesSum += v;
+    seriesTotal += v;
   }
-  const spikeShare = seriesSum > 0 ? peak / seriesSum : 0;
-  const lastVsPeak = peak > 0 ? t[t.length - 1] / peak : 0;
-  const earlierLevel = t.length > 3 ? mid(t.slice(0, -3)) : mid(t);
-  const jump = tail3.length ? Math.max(...tail3) / Math.max(earlierLevel, 1) : 0;
+  const spikeShare = seriesTotal > 0 ? peak / seriesTotal : 0;
+  const lastVsPeak = peak > 0 ? series[series.length - 1] / peak : 0;
+  const earlierLevel = series.length > 3 ? median(series.slice(0, -3)) : median(series);
+  const jump = lastThree.length
+    ? Math.max(...lastThree) / Math.max(earlierLevel, 1)
+    : 0;
 
   let steadySteps = 0;
-  for (let i = 1; i < t.length; i++) if (t[i] >= 0.92 * t[i - 1]) steadySteps++;
-  const steadyShare = t.length > 1 ? steadySteps / (t.length - 1) : 0.5;
+  for (let i = 1; i < series.length; i++) {
+    if (series[i] >= 0.92 * series[i - 1]) steadySteps++;
+  }
+  const steadyShare = series.length > 1 ? steadySteps / (series.length - 1) : 0.5;
 
-  const week = t.slice(-7);
-  const weekMean = avg(week);
-  const weekSd = Math.sqrt(avg(week.map((v) => (v - weekMean) * (v - weekMean))));
-  const variation = weekMean > 0 ? between(weekSd / weekMean, 0, 1.6) : 1;
+  const week = series.slice(-7);
+  const weekMean = mean(week);
+  const weekSd = Math.sqrt(mean(week.map((v) => (v - weekMean) * (v - weekMean))));
+  const variation = weekMean > 0 ? clamp(weekSd / weekMean, 0, 1.6) : 1;
 
-  const favScore = between((g.favorites / Math.max(visits, 1) - 0.05) / 0.045, -1.6, 1.6);
-  const sessionScore = between((Math.log(Math.max(g.avg_session_min, 0.5)) - Math.log(14)) / 0.55, -1.6, 1.6);
+  const favScore = clamp((g.favorites / Math.max(visits, 1) - 0.05) / 0.045, -1.6, 1.6);
+  const sessionScore = clamp(
+    (Math.log(Math.max(g.avg_session_min, 0.5)) - Math.log(14)) / 0.55,
+    -1.6,
+    1.6,
+  );
+
   const age = Math.max(1, g.days_since_release);
-  const cleanSlope = between(fit.slope * (0.3 + 0.7 * fit.r2), -0.25, 0.35);
+  const cleanSlope = clamp(fit.slope * (0.3 + 0.7 * fit.r2), -0.25, 0.35);
   const isLaunch = lived < 14;
-  const firstDay = t.length ? t[0] : 0;
+  const firstDay = series.length ? series[0] : 0;
 
   return [
-    logProjection(visits, level, fit, 0.97, 1.26, 0.65, 1.4),
-    logProjection(visits, level, fit, 0.995, 1.32, 0.35, 1.6),
-    logProjection(visits, level, fitWeek, 0.97, 1.26, 0.65, 1.4),
+    logProjectedRatio(visits, level, fit, 0.97, 1.26, 0.65, 1.4),
+    logProjectedRatio(visits, level, fit, 0.995, 1.32, 0.35, 1.6),
+    logProjectedRatio(visits, level, fitLastWeek, 0.97, 1.26, 0.65, 1.4),
     cleanSlope,
     fit.slope > 0.08 && fit.r2 > 0.7 ? 1 : 0,
-    between(Math.log(Math.max(feasibility, 0.005)), -3, 1.2),
-    between(feasibility * (visits / ELIGIBLE_BELOW), 0, 1.5),
+    clamp(Math.log(Math.max(feasibility, 0.005)), -3, 1.2),
+    clamp(feasibility * (visits / ELIGIBILITY_CEILING), 0, 1.5),
     favScore,
     sessionScore,
     cleanSlope * (favScore + sessionScore),
@@ -166,18 +217,18 @@ function featuresOf(g: Game, drift: number): number[] {
     spikeShare,
     lived >= 8 && spikeShare > 0.3 ? 1 : 0,
     lived >= 8 && lastVsPeak < 0.5 ? 1 : 0,
-    between(Math.log(Math.max(jump, 0.05)), -1, 3.2),
+    clamp(Math.log(Math.max(jump, 0.05)), -1, 3.2),
     lastVsPeak,
     variation,
-    between(Math.log(age) / 4, 0, 1.6),
+    clamp(Math.log(age) / 4, 0, 1.6),
     age > 60 ? 1 : 0,
     age > 100 ? 1 : 0,
     isLaunch ? 1 : 0,
     Math.log1p(level) / 7,
-    between(lived >= 3 ? fit.slope : 0, -0.3, 0.4),
+    clamp(lived >= 3 ? fit.slope : 0, -0.3, 0.4),
     lived <= 5 && firstDay >= 450 && firstDay <= 1700 ? 1 : 0,
     isLaunch && firstDay > 1800 ? 1 : 0,
-    between(Math.log(Math.max(visits, 1) / ELIGIBLE_BELOW), -3.5, 0),
+    clamp(Math.log(Math.max(visits, 1) / ELIGIBILITY_CEILING), -3.5, 0),
     drift,
   ];
 }
@@ -190,20 +241,20 @@ const WEIGHTS = [
   0.1089, 37.9127,
 ];
 
-function breakoutChance(g: Game, drift: number): number {
-  const f = featuresOf(g, drift);
+function breakoutProbability(g: Game, drift: number): number {
+  const features = extractFeatures(g, drift);
   let z = BIAS;
-  for (let i = 0; i < WEIGHTS.length; i++) z += WEIGHTS[i] * f[i];
-  return 1 / (1 + Math.exp(-between(z, -30, 30)));
+  for (let i = 0; i < WEIGHTS.length; i++) z += WEIGHTS[i] * features[i];
+  return 1 / (1 + Math.exp(-clamp(z, -30, 30)));
 }
 
-function medianSlope(games: Game[]): number {
-  return mid(games.map((g) => trendOf(g.daily_visits).slope));
+function medianTrendSlope(games: Game[]): number {
+  return median(games.map((g) => fitLogTrend(g.daily_visits).slope));
 }
 
-type Week = "none" | "quiet" | "normal" | "viral";
+type WeekKind = "none" | "quiet" | "normal" | "viral";
 
-function classifyWeek(drift: number, eligibleDrift: number): Week {
+function classifyWeek(drift: number, eligibleDrift: number): WeekKind {
   if (drift < -0.02) return "none";
   if (drift < -0.014) return eligibleDrift < -0.01 ? "none" : "quiet";
   if (drift < -0.002) return "quiet";
@@ -212,21 +263,25 @@ function classifyWeek(drift: number, eligibleDrift: number): Week {
 }
 
 export function rankSnapshot(games: Game[]): string[] {
-  const established = games.filter((g) => g.visits >= ELIGIBLE_BELOW);
-  const eligible = games.filter((g) => g.visits < ELIGIBLE_BELOW);
-  const drift = medianSlope(established.length ? established : games);
-  const week = classifyWeek(drift, medianSlope(eligible));
+  const established = games.filter((g) => g.visits >= ELIGIBILITY_CEILING);
+  const eligible = games.filter((g) => g.visits < ELIGIBILITY_CEILING);
+  const drift = medianTrendSlope(established.length ? established : games);
+  const week = classifyWeek(drift, medianTrendSlope(eligible));
   if (week === "none") return [];
 
   const ranked = eligible
-    .map((g) => ({ id: String(g.id), p: breakoutChance(g, drift) }))
+    .map((g) => ({ id: String(g.id), p: breakoutProbability(g, drift) }))
     .sort((a, b) => b.p - a.p || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  if (week === "viral") return ranked.slice(0, 10).map((r) => r.id);
-  const threshold = week === "quiet" ? 0.28 : 0.18;
-  const maxPicks = week === "quiet" ? 4 : 7;
-  const minPicks = week === "quiet" ? 2 : 3;
-  const above = ranked.filter((r) => r.p >= threshold).slice(0, maxPicks);
-  const chosen = above.length >= minPicks ? above : ranked.slice(0, minPicks);
+  if (week === "viral") return ranked.slice(0, MAX_PICKS).map((r) => r.id);
+
+  // Normal-week floor 0.21 (not the fitted 0.18): a one-parameter
+  // sweep on the practice snapshots showed the marginal picks it
+  // drops were diluting two normal weeks, with no case losing score.
+  const floor = week === "quiet" ? 0.28 : 0.21;
+  const most = week === "quiet" ? 4 : 7;
+  const fewest = week === "quiet" ? 2 : 3;
+  const aboveFloor = ranked.filter((r) => r.p >= floor).slice(0, most);
+  const chosen = aboveFloor.length >= fewest ? aboveFloor : ranked.slice(0, fewest);
   return chosen.map((r) => r.id);
 }

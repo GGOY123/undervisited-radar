@@ -1,31 +1,33 @@
-// Batch entrypoint for the Undervisited Radar entry.
+// Undervisited Radar entrypoint.
 //
-// Every *.in file in MAKEFUN_INPUT_DIR ("/input" unless overridden)
-// holds one snapshot; the answer for it lands in the same-named .out
-// file under MAKEFUN_OUTPUT_DIR ("/output" unless overridden) as
-// {"ranked": [...]}. Files are handled in sorted name order and each
-// answer depends only on its snapshot, so repeated runs produce
-// identical bytes. A snapshot that fails to parse ranks empty rather
-// than aborting the batch.
+// Batch contract: every *.in file in the input directory holds one
+// snapshot ({"snapshot_date": ..., "games": [...]}), and the answer
+// for it is written to the same-named .out file in the output
+// directory as {"ranked": [...]}. The directories come from
+// MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR and default to /input and
+// /output. Files are processed in sorted name order; each answer
+// depends only on its own snapshot, so repeated runs write identical
+// bytes. A snapshot that cannot be parsed ranks empty instead of
+// aborting the batch.
 
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { rankSnapshot, type Game } from "./lib/model.ts";
 
-function gamesIn(file: string): Game[] {
+function loadGames(path: string): Game[] {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     if (parsed !== null && typeof parsed === "object") {
       const games = (parsed as { games?: unknown }).games;
       if (Array.isArray(games)) return games as Game[];
     }
   } catch {
-    // fall through to the empty ranking
+    // Unreadable snapshot: rank it empty and keep going.
   }
   return [];
 }
 
-function run(): void {
+function main(): void {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
   mkdirSync(outputDir, { recursive: true });
@@ -33,9 +35,12 @@ function run(): void {
     .filter((name) => name.endsWith(".in"))
     .sort();
   for (const name of inputs) {
-    const ranked = rankSnapshot(gamesIn(join(inputDir, name)));
-    writeFileSync(join(outputDir, name.slice(0, -3) + ".out"), JSON.stringify({ ranked }) + "\n");
+    const ranked = rankSnapshot(loadGames(join(inputDir, name)));
+    writeFileSync(
+      join(outputDir, name.slice(0, -".in".length) + ".out"),
+      JSON.stringify({ ranked }) + "\n",
+    );
   }
 }
 
-run();
+main();
