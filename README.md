@@ -22,7 +22,13 @@ ten game ids, likeliest breakout first.
   shipped weights average 24 week-bootstrap refits (bagging), and
   the second model drops three collinear features. The bagged
   ensemble replaced a single fit after cross-validation favored it
-  (leave-one-week-out 8.97 vs 8.84; perturbed weeks +0.004 paired).
+  on both yardsticks: leave-one-week-out over the twelve practice
+  weeks 8.9703 vs 8.8418 for the single fit (no week kind
+  regressed), and 51 synthetic weeks rebuilt in the hidden-set
+  composition (6 quiet / 3 normal / 6 viral / 2 no-breakout, scored
+  with the official checker) 0.6720 vs 0.6601. The compressed repo
+  also shrank from 6,970 to about 5,800 bytes (tar of the five tracked
+  files, gzip -9), which only matters if two entries tie on score.
 - **Week classification.** Platform drift — the median log trend of
   established games (25,000+ visits) — separates quiet, normal,
   viral, and no-breakout weeks. The no-breakout threshold sits

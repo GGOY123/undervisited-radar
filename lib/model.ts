@@ -135,11 +135,15 @@ const WB = [0.7522, 0.262, 0, -1.3545, 0.7975, 0.4928, -1.0734, 0.5706, 0.4795, 
 
 const sigmoid = (z: number) => 1 / (1 + Math.exp(-clamp(z, -30, 30)));
 
+function dot(bias: number, weights: number[], f: number[]): number {
+  let z = bias;
+  for (let i = 0; i < weights.length; i++) z += weights[i] * f[i];
+  return z;
+}
+
 function probability(g: Game, drift: number): number {
   const f = features(g, drift);
-  let za = BIAS_A, zb = BIAS_B;
-  for (let i = 0; i < WA.length; i++) { za += WA[i] * f[i]; zb += WB[i] * f[i]; }
-  return (sigmoid(za) + sigmoid(zb)) / 2;
+  return (sigmoid(dot(BIAS_A, WA, f)) + sigmoid(dot(BIAS_B, WB, f))) / 2;
 }
 
 export function rankSnapshot(games: Game[]): string[] {
